@@ -146,6 +146,7 @@
   ],
   "-wex-noaccel": [],
   "-wex-display-trace": [],
+  "-wex-edp-optional-rate": [],
   "-wex-adlp-readout": [],
   "-wex-adlp-load-only": [],
   "-wex-display13-offline": [],

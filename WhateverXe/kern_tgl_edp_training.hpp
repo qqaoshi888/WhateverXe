@@ -14,7 +14,7 @@
 #include <mach/mach_types.h>
 
 class KernelPatcher;
-namespace XELP { namespace VBT { struct Ports; } }
+namespace XELP { struct Profile; namespace VBT { struct Ports; } }
 
 namespace TGLEDPTraining {
 struct State {
@@ -42,5 +42,14 @@ struct Host {
 };
 bool install(State &state, KernelPatcher &patcher, size_t index,
  mach_vm_address_t address, size_t size, const Host &host);
+
+// Independent opt-in adapter for receivers that report MAX_LINK_RATE=0 by
+// advertising optional link rates instead (WhateverXe #154). It rides on the
+// AUX wrappers owned by kern_xe.cpp and is independent of -wex-edp-fix-training.
+void configureOptionalRate(bool requested, bool *active, void **observationController,
+ const XELP::VBT::Ports *ports, const XELP::Profile *profile,
+ mach_vm_address_t *orgReadAUX, mach_vm_address_t *orgWriteAUX);
+void optionalRateFixRead(void *port, uint32_t address, void *data, uint32_t length);
+uint32_t optionalRateWrite(void *port, uint32_t address, void *data, uint32_t length);
 }
 #endif

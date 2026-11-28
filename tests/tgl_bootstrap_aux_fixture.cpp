@@ -18,6 +18,7 @@ void IODelay(unsigned){assert(false);}void IOSleep(unsigned){assert(false);}
 static TGLPcodeGate tglPcodeGate;
 constexpr uint32_t kIOReturnNotReady=0xe00002d8;
 #include "adapter.inc"
+#include "kern_tgl_edp_training.hpp"
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 template<class... T> void tglDPCDRecord(T...){}
 struct XE {
@@ -27,6 +28,14 @@ struct XE {
  static uint32_t wrapTGLI2CAUX(void*,uint32_t,uint32_t*,uint32_t,uint8_t);
 };
 XE driver,*callbackXE=&driver;
+// The real adapter lives in kern_tgl_edp_training.cpp; keep this harness
+// focused on bootstrap serialization.
+namespace TGLEDPTraining {
+void optionalRateFixRead(void *,uint32_t,void *,uint32_t) {}
+uint32_t optionalRateWrite(void *port,uint32_t address,void *data,uint32_t length) {
+ return FunctionCast(XE::wrapTGLWriteAUX,callbackXE->orgTGLWriteAUX)(port,address,data,length);
+}
+}
 #include "wrappers.inc"
 alignas(8) uint8_t controller[0xe00],ports[6][0x600],manager[0x100];uint32_t config[6][8];
 IOLock coldLock;void *noAccess;std::atomic<unsigned> nativeCalls{0};

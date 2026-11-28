@@ -3,6 +3,8 @@
 // through the Host/State indirection documented in the header.
 #include "kern_tgl_edp_training.hpp"
 #include "kern_vbt.hpp"
+#include "kern_xelp_platform.hpp"
+#include "kern_xelp_display_resources.hpp"
 #include <Headers/kern_patcher.hpp>
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOLib.h>
@@ -248,6 +250,151 @@ bool install(State &inState, KernelPatcher &patcher, size_t index,
  inState.trainingFixReady=trainingFix && inState.panelPowerFunctionReady && inState.lightUpReady;
  root->setProperty("TGLEDPTrainingFixReady",inState.trainingFixReady);
  return trainingFix;
+}
+
+namespace {
+constexpr uint32_t OptionalRateLinkRate=0x001;
+constexpr uint32_t OptionalRateTable=0x010;
+constexpr uint32_t OptionalRateBwSet=0x100;
+constexpr uint32_t OptionalRateRateSet=0x115;
+bool optReady {},optResolved {};
+uint32_t optBusy {},optIndex {},optLanes {};
+uint8_t optLegacy {};
+bool *optActive {};
+void **optObservation {};
+const XELP::VBT::Ports *optPorts {};
+const XELP::Profile *optProfile {};
+mach_vm_address_t *optOrgRead {},*optOrgWrite {};
+
+using AuxReadFn=uint32_t (*)(void *,uint32_t,void *,uint32_t);
+using AuxWriteFn=uint32_t (*)(void *,uint32_t,void *,uint32_t);
+
+uint32_t nativeRead(void *port,uint32_t address,void *data,uint32_t length) {
+ const auto fn=optOrgRead ? *optOrgRead : 0;
+ return fn ? reinterpret_cast<AuxReadFn>(fn)(port,address,data,length) : kIOReturnNotReady;
+}
+uint32_t nativeWrite(void *port,uint32_t address,void *data,uint32_t length) {
+ const auto fn=optOrgWrite ? *optOrgWrite : 0;
+ return fn ? reinterpret_cast<AuxWriteFn>(fn)(port,address,data,length) : kIOReturnNotReady;
+}
+// Apple only understands the legacy RBR/HBR/HBR2 codes; map the matching eDP
+// optional-rate entries (200 kHz units) so the sink and source agree.
+int legacyFor(uint32_t rate) {
+ if(rate==0x1FA4)return 0x06; // 1.62 G
+ if(rate==0x34BC)return 0x0A; // 2.70 G
+ if(rate==0x6978)return 0x14; // 5.40 G
+ return -1;
+}
+// Same bound-port evidence as the panel adapter, but never touches external
+// TC/DP ports: VBT must mark this DDI as an internal DisplayPort.
+bool panelPort(void *port) {
+ if(!optReady || !optActive || !*optActive || !optProfile || optProfile->overridden())return false;
+ if(XELP::displayAdapter(optProfile->family)!=XELP::DisplayAdapter::TGL)return false;
+ if(!port || !optObservation || !*optObservation || !optPorts || !optPorts->valid() ||
+    !optPorts->panel.valid)return false;
+ const auto ddi=optPorts->panel.ddi;
+ if(ddi>=2 || !(optPorts->present&(1U<<ddi)) ||
+    !optPorts->port[ddi].internal() || !optPorts->port[ddi].dp())return false;
+ auto bytes=static_cast<uint8_t *>(port);
+ auto cfg=*reinterpret_cast<uint32_t **>(bytes+0x548);
+ auto access=*reinterpret_cast<void **>(bytes+0x578);
+ return cfg && cfg[0]==ddi && cfg[2]==0 && cfg[3]==0 && !bytes[0x117] && access &&
+  access==*reinterpret_cast<void **>(static_cast<uint8_t *>(*optObservation)+0xC40);
+}
+// Read the sink's optional-rate table once. The highest entry that maps to a
+// legacy code Apple accepts is selected; a table without such an entry fails
+// closed so the native training path remains untouched.
+bool resolve(void *port) {
+ if(optResolved)return optLegacy!=0;
+ uint32_t idle=0;
+ if(!__atomic_compare_exchange_n(&optBusy,&idle,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+  return false;
+ uint8_t lanes=0,table[16] {};
+ bool ok=false;
+ if(!nativeRead(port,0x002,&lanes,1) && (lanes&0x1F)>=1 && (lanes&0x1F)<=4 &&
+    !nativeRead(port,OptionalRateTable,table,sizeof(table))) {
+  for(int i=7;i>=0;--i) {
+   const auto rate=static_cast<uint32_t>(table[2*i]|(table[2*i+1]<<8));
+   const auto legacy=legacyFor(rate);
+   if(rate && legacy>0) {
+    optIndex=static_cast<uint32_t>(i);
+    optLegacy=static_cast<uint8_t>(legacy);
+    optLanes=lanes&0x1F;
+    ok=true;
+    break;
+   }
+  }
+ }
+ __atomic_store_n(&optBusy,0,__ATOMIC_RELEASE);
+ optResolved=true;
+ uint32_t record[] {1,ok?1U:0U,optIndex,optLegacy,optLanes,
+  static_cast<uint32_t>(table[14]|(table[15]<<8))};
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPOptionalRate",record,sizeof(record));
+ if(!ok)SYSLOG("igfx","eDP optional-rate table/lane decode failed");
+ return ok;
+}
+}
+
+void configureOptionalRate(bool requested,bool *active,void **observationController,
+ const XELP::VBT::Ports *ports,const XELP::Profile *profile,
+ mach_vm_address_t *orgReadAUX,mach_vm_address_t *orgWriteAUX) {
+ optActive=active;optObservation=observationController;optPorts=ports;optProfile=profile;
+ optOrgRead=orgReadAUX;optOrgWrite=orgWriteAUX;
+ optReady=requested && active && observationController && ports && profile &&
+  orgReadAUX && orgWriteAUX &&
+  XELP::displayAdapter(profile->family)==XELP::DisplayAdapter::TGL && !profile->overridden();
+ optResolved=false;optIndex=0;optLanes=0;optLegacy=0;optBusy=0;
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPOptionalRateReady",optReady);
+}
+
+void optionalRateFixRead(void *port,uint32_t address,void *data,uint32_t length) {
+ if(!optReady || !data || !panelPort(port))return;
+ auto bytes=static_cast<uint8_t *>(data);
+ const bool linkRate=address<=OptionalRateLinkRate && length>OptionalRateLinkRate-address;
+ const bool bandwidth=address==OptionalRateBwSet && length;
+ if((!linkRate && !bandwidth) || !resolve(port))return;
+ // MAX_LINK_RATE=0 sinks need a legacy code for the driver, while 0x115 is
+ // programmed with the real optional-rate index on the matching write.
+ if(bandwidth) {
+  if(!bytes[0])bytes[0]=optLegacy;
+ } else {
+  const auto at=OptionalRateLinkRate-address;
+  if(!bytes[at])bytes[at]=optLegacy;
+ }
+}
+
+uint32_t optionalRateWrite(void *port,uint32_t address,void *data,uint32_t length) {
+ auto bytes=static_cast<uint8_t *>(data);
+ if(address!=OptionalRateBwSet || !bytes || !length || length>16 || !optReady ||
+    !panelPort(port) || !resolve(port) || bytes[0]!=optLegacy)
+  return nativeWrite(port,address,data,length);
+ // 0x115 must be programmed before LINK_BW_SET; the reordered sequence is what
+ // keeps this sink training without a retry/hang.
+ uint32_t idle=0;
+ if(!__atomic_compare_exchange_n(&optBusy,&idle,1,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED))
+  return kIOReturnBusy;
+ uint32_t error=0;
+ uint8_t rate=0;
+ if(!(error=nativeRead(port,OptionalRateRateSet,&rate,1))) {
+  rate=static_cast<uint8_t>((rate&0xF8U)|(optIndex&7U));
+  error=nativeWrite(port,OptionalRateRateSet,&rate,1);
+ }
+ if(!error) {
+  IODelay(100);
+  uint8_t translated[16] {};
+  memcpy(translated,bytes,length);
+  translated[0]=0;
+  error=nativeWrite(port,address,translated,length);
+ }
+ if(!error) {
+  uint8_t verify=0;
+  error=nativeRead(port,OptionalRateRateSet,&verify,1);
+  if(!error && (verify&7U)!=(optIndex&7U))error=kIOReturnIOError;
+ }
+ __atomic_store_n(&optBusy,0,__ATOMIC_RELEASE);
+ if(!error)
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPOptionalRateIndex",optIndex,32);
+ return error;
 }
 
 } // namespace TGLEDPTraining
