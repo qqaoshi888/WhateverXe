@@ -18,6 +18,7 @@ State *state {};
 Host host {};
 
 uint32_t wrapLightUp(void *controller,void *fb,void *path,const void *timing);
+uint32_t wrapFramebufferPower(void *fb,uint32_t powerState);
 
 // Internal panel DDI for the eDP fix. Unlike tglPanelDepthPort this does not
 // require the port to be active (+0x117), because the fix may run during a
@@ -156,7 +157,7 @@ uint32_t wrapLightUp(void *controller,void *fb,void *path,const void *timing) {
  const auto orgRead=host.orgRegisterRead ? *host.orgRegisterRead : 0;
  // Cycle only the qualified internal panel path.
  if(s && s->trainingFixReady && s->panelPowerFunctionReady && s->panelPowerFunction &&
-    orgRead && observation && ctl==observation && access &&
+    orgRead && observation && ctl==observation && access && !s->wakeCycleBusy &&
     fb==*reinterpret_cast<void **>(ctl+0xD60) && cfg && cfg[0]==0 && cfg[2]==0 && cfg[3]==0) {
   using ReadFn=uint32_t (*)(void *,unsigned long);
   const auto read=reinterpret_cast<ReadFn>(orgRead);
@@ -192,6 +193,41 @@ uint32_t wrapLightUp(void *controller,void *fb,void *path,const void *timing) {
  if(!s || !s->orgLightUp)return 0;
  using LightUpFn=uint32_t (*)(void *,void *,void *,const void *);
  return reinterpret_cast<LightUpFn>(s->orgLightUp)(controller,fb,path,timing);
+}
+
+// Wake path: the donor's Doze/long-idle resume can reach Phase 2 training while
+// the display controller still owns suspended DDI/PG state. Replay a completed
+// power cycle (on -> doze -> on) once after a real display-off transition. The
+// first cold-boot on is never armed, and only the bound internal framebuffer
+// participates.
+uint32_t wrapFramebufferPower(void *fb,uint32_t powerState) {
+ auto s=state;
+ if(!s || !s->orgFramebufferPower)return kIOReturnNotReady;
+ using PowerFn=uint32_t (*)(void *,uint32_t);
+ const auto call=reinterpret_cast<PowerFn>(s->orgFramebufferPower);
+ auto ctl=host.observationController ?
+  static_cast<uint8_t *>(*host.observationController) : nullptr;
+ const bool panel=s->wakeCycleReady && host.active && *host.active && ctl &&
+  fb==*reinterpret_cast<void **>(ctl+0xD60);
+ if(!panel)return call(fb,powerState);
+ const uint32_t previous=s->wakeCycleLast;
+ if(previous==2U && (powerState==0U || powerState==1U))s->wakeCycleArmed=true;
+ if(s->wakeCycleArmed && powerState==2U && previous!=2U && !s->wakeCycleBusy) {
+  s->wakeCycleBusy=true;
+  const uint32_t on1=call(fb,2);
+  const uint32_t off=call(fb,1);
+  const uint32_t on2=call(fb,2);
+  s->wakeCycleBusy=false;
+  s->wakeCycleArmed=false;
+  s->wakeCycleLast=2;
+  ++s->wakeCycleCount;
+  uint32_t rec[]={1,previous,powerState,on1,off,on2,s->wakeCycleCount};
+  IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPWakeCycle",rec,sizeof(rec));
+  return on2;
+ }
+ const auto result=call(fb,powerState);
+ s->wakeCycleLast=powerState;
+ return result;
 }
 
 } // namespace
@@ -247,6 +283,27 @@ bool install(State &inState, KernelPatcher &patcher, size_t index,
   if(inState.panelPowerFunctionReady)inState.panelPowerFunction=ppsFn;
   root->setProperty("TGLPanelPowerFunctionReady",inState.panelPowerFunctionReady);
  }
+ // Independent of -wex-edp-fix-training: replay a framebuffer power cycle on
+ // display wake for donors whose Doze/long-idle resume fails Phase 2 training.
+ const bool wakeCycle=checkKernelArgument("-wex-edp-wake-cycle");
+ if(wakeCycle && !inState.orgFramebufferPower) {
+  const char *symbol="__ZN21AppleIntelFramebuffer24setFramebufferPowerStateEj";
+  const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x41,0x89,0xf6,0x49,0x89,0xff};
+  const auto fn=patcher.solveSymbol(index,symbol,address,size);patcher.clearError();
+  bool known=fn && !memcmp(reinterpret_cast<void *>(fn),entry,sizeof(entry));
+  if(known) {
+   KernelPatcher::RouteRequest route(symbol,wrapFramebufferPower,inState.orgFramebufferPower);
+   known=patcher.routeMultiple(index,&route,1,address,size);
+   patcher.clearError();
+  }
+  inState.wakeCycleReady=known && inState.orgFramebufferPower;
+  inState.wakeCycleArmed=false;inState.wakeCycleBusy=false;inState.wakeCycleLast=UINT32_MAX;
+ } else if(wakeCycle) {
+  inState.wakeCycleReady=true;
+ } else {
+  inState.wakeCycleReady=false;
+ }
+ root->setProperty("TGLEDPWakeCycleReady",inState.wakeCycleReady);
  inState.trainingFixReady=trainingFix && inState.panelPowerFunctionReady && inState.lightUpReady;
  root->setProperty("TGLEDPTrainingFixReady",inState.trainingFixReady);
  return trainingFix;

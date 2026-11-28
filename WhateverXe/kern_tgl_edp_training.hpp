@@ -29,6 +29,11 @@ struct State {
  mach_vm_address_t powerWellEnableAux {},powerWellDisableAux {};
  mach_vm_address_t powerWellEnableDDI {},powerWellDisableDDI {};
  mach_vm_address_t powerWellEnableEngine {};
+ // Independent opt-in: replay a framebuffer power cycle on display wake.
+ mach_vm_address_t orgFramebufferPower {};
+ bool wakeCycleReady {},wakeCycleArmed {},wakeCycleBusy {};
+ uint32_t wakeCycleLast {UINT32_MAX};
+ uint32_t wakeCycleCount {};
 };
 // Live upstream state needed while the hooks run. Member addresses stay valid
 // for the XE singleton lifetime; adlsLightUp is a snapshot taken after the
