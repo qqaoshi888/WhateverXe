@@ -150,5 +150,9 @@
   "-wex-display13-offline": [],
   "-wex-dsi-hdmi-test": [],
   "-wex-dsi-power-test": [],
-  "-wex-no-edp": []
+  "-wex-no-edp": [],
+  "-wex-edp-fix-training": [],
+  "-wex-edp-optional-rate": [],
+  "-wex-edp-wake-cycle": []
+
 }
