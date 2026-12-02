@@ -22,6 +22,7 @@ struct State {
  mach_vm_address_t orgLightUp {};
  mach_vm_address_t panelPowerFunction {};
  bool panelPowerFunctionReady {},coldCycleDone {};
+ bool fullCycle {}; // -wex-edp-full-cycle: legacy cold sink reset + donor T12
  bool trainingFixReady {};
  bool powerDomainReady {};
  uint32_t repairBusy {};

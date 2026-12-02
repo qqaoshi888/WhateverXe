@@ -156,9 +156,19 @@ uint32_t wrapLightUp(void *controller,void *fb,void *path,const void *timing) {
   static_cast<uint8_t *>(*host.observationController) : nullptr;
  const auto orgRead=host.orgRegisterRead ? *host.orgRegisterRead : 0;
  // Cycle only the qualified internal panel path.
- if(s && s->trainingFixReady && s->panelPowerFunctionReady && s->panelPowerFunction &&
+ const bool qualified=s && s->trainingFixReady && s->panelPowerFunctionReady && s->panelPowerFunction &&
     orgRead && observation && ctl==observation && access && !s->wakeCycleBusy &&
-    fb==*reinterpret_cast<void **>(ctl+0xD60) && cfg && cfg[0]==0 && cfg[2]==0 && cfg[3]==0) {
+    fb==*reinterpret_cast<void **>(ctl+0xD60) && cfg && cfg[0]==0 && cfg[2]==0 && cfg[3]==0;
+ // A cold boot starts from the firmware (GOP) image already on screen. Cycling
+ // the sink here blanks the Apple logo and forces a fresh link training that
+ // shows up as color blocks before the logo returns. Skip that first cycle by
+ // default and cycle only on wake. -wex-edp-full-cycle restores the legacy
+ // cold-boot cycle and donor T12 for troubleshooting a black cold boot.
+ const bool coldFirst=qualified && !s->coldCycleDone;
+ if(qualified)s->coldCycleDone=true;
+ auto root=IORegistryEntry::getRegistryRoot();
+ if(coldFirst && !s->fullCycle)root->setProperty("TGLPanelColdCycleSkipped",true);
+ if(qualified && (s->fullCycle || !coldFirst)) {
   using ReadFn=uint32_t (*)(void *,unsigned long);
   const auto read=reinterpret_cast<ReadFn>(orgRead);
   // {2, seq, statusBefore, controlBefore, surface, mainPower, ioPower,
@@ -171,18 +181,20 @@ uint32_t wrapLightUp(void *controller,void *fb,void *path,const void *timing) {
   const auto panel=reinterpret_cast<PanelPowerFn>(s->panelPowerFunction);
   rec[7]=panel(ctl,0);
   uint32_t t12=*reinterpret_cast<uint32_t *>(ctl+0x1558);
-  if(!t12 || t12>31)t12=6;
+  if(s->fullCycle) {
+   if(!t12 || t12>31)t12=6;
+  } else {
+   // Keep the smallest donor T12 slice (1 x 100 ms) plus the 100 ms margin;
+   // longer values only prolong the black/backlit window on wake.
+   if(!t12 || t12>1)t12=1;
+  }
   // Donor T12 is expressed in 100 ms units; add 100 ms margin.
   rec[8]=t12;
   IOSleep(t12*100+100);
   rec[9]=panel(ctl,2);
   rec[10]=read(access,0xC7200);
-  auto root=IORegistryEntry::getRegistryRoot();
   root->setProperty("TGLPanelCycle",rec,sizeof(rec));
-  if(!s->coldCycleDone) {
-   s->coldCycleDone=true;
-   root->setProperty("TGLPanelColdCycle",rec,sizeof(rec));
-  }
+  if(coldFirst)root->setProperty("TGLPanelColdCycle",rec,sizeof(rec));
  }
  // DDI/PG power-domain repair, as late as possible before the native light-up.
  if(s && s->trainingFixReady && s->powerDomainReady) {
@@ -236,8 +248,10 @@ bool install(State &inState, KernelPatcher &patcher, size_t index,
  mach_vm_address_t address, size_t size, const Host &inHost) {
  state=&inState;host=inHost;
  const bool trainingFix=checkKernelArgument("-wex-edp-fix-training");
+ inState.fullCycle=checkKernelArgument("-wex-edp-full-cycle");
  auto root=IORegistryEntry::getRegistryRoot();
  root->setProperty("TGLEDPTrainingFix",trainingFix);
+ root->setProperty("TGLEDPFullCycle",inState.fullCycle);
  if(trainingFix) {
   // Resolve the donor DDI/PG/AUX power-well entries.
   const char *auxOn="__ZN19AppleIntelPowerWell18enablePowerWellAuxEj";
