@@ -134,6 +134,13 @@ private:
  static uint32_t wrapADLSPanelBacklight(void *controller,uint32_t brightness);
  static void wrapADLSPanelPWMEnable(void *access);
     mach_vm_address_t orgADLSPowerPG {};
+    // G15 (03/11): CDCLK do GOP do RPL-S/HX (172,8 MHz) fora da tabela do probe da Apple; ver wrapADLSCDClockProbe.
+    mach_vm_address_t orgADLSCDClockProbe {}, adlsDisableCDClock {}, adlsSetCDClock {};
+    static uint64_t wrapADLSCDClockProbe(void *controller);
+    // G15 (09/11): painel desligado no despertar via Doze -> Wake (o LightUpEDP nao e chamado); ver wrapADLSSetMode.
+    void g15AdlsFbBoot(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+    mach_vm_address_t orgADLSSetMode {}, adlsPanelPowerFn {}; mach_vm_address_t adlsDC6On {}, adlsDC6Off {};
+    static uint32_t wrapADLSSetMode(void *controller,void *fb,void *path,const void *timing);
     static uint8_t *adlsPowerTarget(void *power);
     static void wrapADLSPowerPG(void *power,bool enable,uint32_t requested);
     __attribute__((noinline)) void routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
@@ -577,9 +584,11 @@ private:
 	static bool prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained);
 	static uint32_t tglPanelDepthPort(void *port);
 	static void wrapTGLModeTiming(void *controller,void *fb,void *timing);
+
 	// AI 修改: internal eDP training fix (-wex-edp-fix-training). The state and
 	// hooks live in kern_tgl_edp_training.{hpp,cpp}.
 	TGLEDPTraining::State tglEDPTraining;
+
 	mach_vm_address_t orgTGLGamma10 {}, orgTGLRegisterWrite {}, orgTGLFastRegisterWrite {};
 	static void wrapTGLGamma10(void *path, void *transaction, uint32_t control);
 	static void wrapTGLRegisterWrite(void *access, unsigned long reg, uint32_t value);
@@ -608,6 +617,9 @@ private:
 	static void tglObserveCursorLifetime(void *controller, void *fb, void *info, uint32_t event, uint32_t result);
 
 	static void wrapTGLPlaneSetup(void *plane, void *path);
+	static bool adlsPlaneIsPrimaryA(void *plane, void *fb);
+	static void adlsPlaneCoherenceSetup(void *plane, void *fb, bool done);
+	static uint32_t adlsPlaneCoherenceWrite(void *access, unsigned long reg, uint32_t value, bool fast, void *caller);
 	static void wrapTGLColorMode(void *controller, void *fb, void *path, uint32_t mode, uint32_t depth, bool flag, const void *timing);
 	static uint32_t wrapTGLPixelInfo(void *fb, int mode, int depth, int aperture, void *info);
 	static bool wrapTGLScanoutAllocate(void *fb);
@@ -1039,5 +1051,6 @@ private:
     struct { uint32_t fStolenMemorySize {}; } framebufferPatch;
     struct { struct { bool FPFStolenMemorySize {}; } bits; } framebufferPatchFlags;
     DVMTCalcFix modDVMTCalcFix;
+	
 };
 #endif
