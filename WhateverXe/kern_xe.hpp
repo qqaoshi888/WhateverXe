@@ -33,6 +33,7 @@
 #include "kern_xelp_donor.hpp"
 #include "kern_xelp_display_contract.hpp"
 #include "kern_xelp_link_requirements.hpp"
+#include "kern_tgl_edp_training.hpp"
 
 #include "kern_dvmt.hpp"
 #include <Headers/kern_patcher.hpp>
@@ -1094,5 +1095,9 @@ private:
     struct { uint32_t fStolenMemorySize {}; } framebufferPatch;
     struct { struct { bool FPFStolenMemorySize {}; } bits; } framebufferPatchFlags;
     DVMTCalcFix modDVMTCalcFix;
+
+	// AI 修改: internal eDP training fix (-wex-edp-fix-training). The state and
+	// hooks live in kern_tgl_edp_training.{hpp,cpp}.
+	TGLEDPTraining::State tglEDPTraining;
 };
 #endif

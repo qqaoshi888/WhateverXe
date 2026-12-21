@@ -16587,14 +16587,20 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				const bool routed = patcher.routeMultiple(index, observations, arrsize(observations), address, size);
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRoutePathObservations", routed);
 				patcher.clearError();
+
+                // Independent opt-in: optional eDP link rates for MAX_LINK_RATE=0 sinks.
+                TGLEDPTraining::configureOptionalRate(
+                    checkKernelArgument("-wex-edp-optional-rate") && routed && orgTGLReadAUX && orgTGLWriteAUX,
+                    &tglActive,&tglObservationController,&firmwarePorts,&xeProfile,&orgTGLReadAUX,&orgTGLWriteAUX);
+
 				tglTrainingRateReady = routed && trainingFrame && processTGLTrainingRate(patcher,index,address,size);
 				IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLTrainingRateReady",tglTrainingRateReady);
-    if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
-     KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
-     tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
-     patcher.clearError();
-    }
-    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootstrapAUXReady",tglBootstrapAUXReady);
+            if(auxKnown && routed && orgTGLReadAUX && orgTGLWriteAUX){
+            KernelPatcher::RouteRequest route(names[2],wrapTGLI2CAUX,orgTGLI2CAUX);
+            tglBootstrapAUXReady=patcher.routeMultiple(index,&route,1,address,size);
+            patcher.clearError();
+            }
+            IORegistryEntry::getRegistryRoot()->setProperty("TGLBootstrapAUXReady",tglBootstrapAUXReady);
 			}
 			{
 				KernelPatcher::RouteRequest observations[] {
@@ -17270,6 +17276,20 @@ void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_
     IORegistryEntry::getRegistryRoot()->setProperty("ADLSPanelPWMReady",adlsPanelPWMReady);
     patcher.clearError();
     // ADLS_PANEL_PWM_INSTALL_END
+   }
+
+   // AI 修改: opt-in internal eDP training fix. The implementation and its
+   // state live in kern_tgl_edp_training.{hpp,cpp} to keep this file small.
+   if(tglActive && !display13FramebufferRequested &&
+    XELP::displayAdapter(xeProfile.family)==XELP::DisplayAdapter::TGL &&
+    XELP::PanelPower::nativePPS0(firmwarePorts,xeProfile.family)) {
+    TGLEDPTraining::Host host;
+    host.active=&tglActive;
+    host.observationController=&tglObservationController;
+    host.orgRegisterRead=&orgTGLRegisterRead;
+    host.ports=&firmwarePorts;
+    host.adlsLightUp=orgADLSLightUpEDP;
+    TGLEDPTraining::install(tglEDPTraining,patcher,index,address,size,host);
    }
 
 			if (tglActive) {
@@ -25919,6 +25939,7 @@ uint32_t XE::wrapTGLReadAUX(void *port, uint32_t address, void *data, uint32_t l
 		return FunctionCast(wrapTGLReadAUX, callbackXE->orgTGLReadAUX)(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, false, true, r, caller);
+    if (!r && data) TGLEDPTraining::optionalRateFixRead(port, address, data, length);
 	g15AuxRecord(port, address, data, length, r);
 	captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),r);
 	return r;
@@ -25935,7 +25956,8 @@ uint32_t XE::sendTGLAUXWrite(void *port,uint32_t address,void *data,uint32_t len
 		return uint32_t(kIOReturnNotReady);
 	tglDPCDRecord(port, address, data, length, true, false, 0, caller);
 	const auto r = tglInvokeBootstrapAUX(callbackXE->tglBootstrapAUXReady, 1, port, [&] {
-		return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
+		//return FunctionCast(wrapTGLWriteAUX, callbackXE->orgTGLWriteAUX)(port, address, data, length);
+        return TGLEDPTraining::optionalRateWrite(port, address, data, length);
 	});
 	tglDPCDRecord(port, address, data, length, true, true, r, caller);
 	g15AuxRecord(port, address, data, length, r);
